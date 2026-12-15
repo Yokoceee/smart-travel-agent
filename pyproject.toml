@@ -1,0 +1,57 @@
+[project]
+name = "smart-travel-assistant"
+version = "0.1.0"
+description = "基于多 Agent 架构的国内旅行规划系统"
+readme = "README.md"
+requires-python = ">=3.13"
+
+dependencies = [
+    # 数据契约
+    "pydantic>=2.9",
+    # 配置与网络
+    "python-dotenv>=1.0",
+    "httpx>=0.27",
+    # LLM（DeepSeek 走 OpenAI 兼容协议）
+    "openai>=1.50",
+    # 多 Agent 编排
+    "langgraph>=0.2.40",
+    "langchain-core>=0.3.20",
+    # Web 界面
+    "streamlit>=1.39",
+    "pydeck>=0.9",
+    # 命令行体验
+    "rich>=13.9",
+    "langchain-openai>=1.6.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.7",
+]
+
+[project.optional-dependencies]
+# 开发期排查用的追踪后端。不装也能跑，只是少了这一路旁路数据。
+langfuse = ["langfuse>=2.50"]
+
+[tool.uv]
+# 这是一个应用，不是要发布到 PyPI 的库，因此不构建分发包
+package = false
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = [".venv", ".tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+# 项目用的是 src 布局但不构建分发包，因此把仓库根目录加入 import 路径
+pythonpath = ["."]

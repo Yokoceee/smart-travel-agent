@@ -1,0 +1,25 @@
+# 环境与密钥
+.env
+.venv/
+
+# 本地工具链（可移植 Node）
+.tools/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 运行时产物
+data/cache/
+data/runs/
+data/exports/
+data/memory.db
+data/*.log
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
