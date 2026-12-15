@@ -80,6 +80,29 @@ class Tracer:
         """上下文管理器形式，自动计时并记录异常。"""
         return _Step(self, name=name, agent=agent, kind=kind)
 
+    def load(self, spans: list[dict[str, Any]]) -> None:
+        """载入已有的 span，用于在后续操作（如局部重排）中延续完整链路。
+
+        局部重规划是承接之前那次规划的，如果不把旧 span 带过来，
+        重排后的 trace 会只剩一条记录，界面上的执行链路就断掉了。
+        """
+        with self._lock:
+            self._spans = [
+                Span(
+                    span_id=str(item.get("span_id", "")),
+                    name=str(item.get("name", "")),
+                    agent=str(item.get("agent", "")),
+                    kind=str(item.get("kind", "node")),
+                    status=str(item.get("status", "ok")),
+                    started_at=str(item.get("started_at", "")),
+                    duration_ms=int(item.get("duration_ms", 0) or 0),
+                    input=str(item.get("input", "")),
+                    output=str(item.get("output", "")),
+                    detail=item.get("detail") or {},
+                )
+                for item in spans
+            ]
+
     def _preview(self, value: Any) -> str:
         if value in (None, ""):
             return ""

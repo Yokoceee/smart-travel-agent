@@ -60,6 +60,7 @@ class TripResult:
     attractions: list[Attraction] = field(default_factory=list)
     hotels: list[Hotel] = field(default_factory=list)
     trace: dict[str, Any] = field(default_factory=dict)
+    spans: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     profile: UserProfile | None = None
@@ -208,6 +209,7 @@ class TripPlanner:
             attractions=[Attraction.model_validate(a) for a in final_state.get("attractions", [])],
             hotels=[Hotel.model_validate(h) for h in final_state.get("hotels", [])],
             trace=tracer.summary(),
+            spans=tracer.to_dicts(),
             events=list(final_state.get("events") or []),
             errors=list(final_state.get("errors") or []),
             profile=profile,
@@ -232,6 +234,7 @@ class TripPlanner:
         用户说「第二天太赶了」时用它，避免整趟重新生成导致其它天也变掉。
         """
         tracer = Tracer(result.trace.get("run_id"))
+        tracer.load(result.spans)  # 延续原链路，避免重排后 trace 只剩一条
         new_day = replan_one_day(
             self.llm,
             tracer,
@@ -270,6 +273,7 @@ class TripPlanner:
             attractions=result.attractions,
             hotels=result.hotels,
             trace=tracer.summary(),
+            spans=tracer.to_dicts(),
             events=[
                 *result.events,
                 {
