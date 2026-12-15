@@ -34,6 +34,8 @@ class Hotel(BaseModel):
     # 由高德/编排补充
     commute_to_attractions: list[CommuteInfo] = Field(default_factory=list)
     recommend_reason: str | None = None
+    # 短标签，用于界面上一眼扫过，如「近西湖」「性价比高」「新装修」
+    highlights: list[str] = Field(default_factory=list)
 
     images: list[str] = Field(default_factory=list)
     detail_url: str | None = None

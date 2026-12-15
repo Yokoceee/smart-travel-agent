@@ -315,6 +315,7 @@ def _extract_attractions(
                 suggest_duration_min=pick.suggest_duration_min,
                 is_outdoor=pick.is_outdoor,
                 indoor_backup_ids=pick.indoor_backup_ids,
+                images=[raw["image"]] if raw.get("image") else [],
                 source={"provider": "fliggy", "raw_id": pick.id},
             )
         )
@@ -388,10 +389,10 @@ def _hotel_prompt(rt: Runtime, c: HardConstraints, anchors: list[str], profile: 
 
 {_dry_run_banner(rt.settings)}
 
-请挑选 3 家酒店候选并说明推荐理由。挑选原则：
+请挑选 6 家酒店候选并说明推荐理由。挑选原则：
 1. 必须在预算范围内；预算充足时优先推荐接近预算上限的高性价比选择，
    不要一味挑最便宜的——用户给预算就是要花在这个区间。
-2. 三家之间要有差异（位置、档次、风格），方便用户权衡。
+2. 六家之间要有差异（位置、档次、风格），覆盖面广一些，方便用户权衡。
 3. 价格是脱敏档位（¥5xx 表示 500-599 元），判断是否超预算时按档位下沿比较。"""
 
 
@@ -438,6 +439,7 @@ def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list
                 rating=raw.get("rating"),
                 nearby_landmark=raw.get("nearby_landmark"),
                 recommend_reason=pick.reason,
+                highlights=pick.highlights,
                 images=[raw["image"]] if raw.get("image") else [],
                 detail_url=raw.get("detail_url"),
                 source={"provider": "fliggy", "raw_id": pick.id},
@@ -455,7 +457,9 @@ PLANNER_SYSTEM = """你是行程编排专家。你会拿到已经定稿的景点
 
 硬性规则：
 1. 只能使用给定的景点和酒店，不能新增不存在的地点。
-2. 每天的活动时长加上通勤时间，不得超过用户给的每日可用时间。
+2. 所有活动（含交通、用餐、休息）都必须排在每日可用时段之内：
+   第一条不早于开始时间，最后一条不晚于结束时间。
+   交通要作为独立的 transfer 项排进时间轴，不要只在别处口头说明。
 3. 降水概率高于 60% 的日期，优先安排室内景点。
 4. 遵守用户的体力档位，每天景点数量不超过上限。
 5. 时间为 24 小时制的 HH:MM。
@@ -638,6 +642,9 @@ def _to_trip_plan(
             day_date = date.fromisoformat(day_out.date)
         except ValueError:
             day_date = c.start_date
+        # 通勤时长由时间轴上的 transfer 项推导，保证与时间轴一致。
+        # 直接采信模型自报的数字会出现「时间轴里已有交通项、又额外报一遍通勤」的重复计算。
+        transfer_minutes = sum(i.duration_min for i in items if i.kind == "transfer")
         days.append(
             DayPlan(
                 date=day_date,
@@ -645,7 +652,7 @@ def _to_trip_plan(
                 items=items,
                 total_cost_min=sum(i.cost_min for i in items),
                 total_cost_max=sum(i.cost_max for i in items),
-                commute_minutes=max(0, day_out.commute_minutes),
+                commute_minutes=transfer_minutes or max(0, day_out.commute_minutes),
                 notes=day_out.notes,
             )
         )

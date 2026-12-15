@@ -30,6 +30,10 @@ class AttractionSelection(BaseModel):
 class HotelPick(BaseModel):
     id: str = Field(description="候选列表中的酒店 id，必须来自工具返回结果")
     reason: str = Field(description="推荐理由，说明位置、价格档位与适用性")
+    highlights: list[str] = Field(
+        default_factory=list,
+        description="2-4 个短标签，每个不超过 6 个字，如 近西湖、性价比高、新装修、地铁口",
+    )
 
 
 class HotelSelection(BaseModel):

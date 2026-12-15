@@ -29,19 +29,55 @@ def verify_plan(
     issues: list[VerificationIssue] = []
     attraction_map = {a.id: a for a in (attractions or [])}
 
-    # 规则 1：每日时间不超上限
-    daily_limit = constraints.daily_minutes
+    # 规则 1：时间轴必须落在每日可用时段内
+    #
+    # 注意这里衡量的是「时间轴跨度」而不是「各项时长之和 + 通勤」。
+    # 因为交通已经作为 transfer 项排在时间轴里了，再把 commute_minutes 加上去
+    # 等于把通勤算了两次，会让所有行程都被误判超时。
     for day in plan.days:
-        used = sum(item.duration_min for item in day.items) + day.commute_minutes
-        if used > daily_limit:
+        if not day.items:
+            continue
+        first = min(item.start_time for item in day.items)
+        last = max(item.end_time for item in day.items)
+        first_min = first.hour * 60 + first.minute
+        last_min = last.hour * 60 + last.minute
+        span = last_min - first_min
+
+        if first < constraints.daily_start_time:
+            issues.append(
+                VerificationIssue(
+                    level="error",
+                    day_index=day.day_index,
+                    rule="starts_too_early",
+                    detail=(
+                        f"第 {day.day_index} 天第一项安排在 {first.strftime('%H:%M')}，"
+                        f"早于可用时段起点 {constraints.daily_start_time.strftime('%H:%M')}"
+                    ),
+                    suggestion="把当天第一项后移",
+                )
+            )
+        if last > constraints.daily_end_time:
+            issues.append(
+                VerificationIssue(
+                    level="error",
+                    day_index=day.day_index,
+                    rule="ends_too_late",
+                    detail=(
+                        f"第 {day.day_index} 天最后一项结束于 {last.strftime('%H:%M')}，"
+                        f"晚于可用时段终点 {constraints.daily_end_time.strftime('%H:%M')}"
+                    ),
+                    suggestion="删减一个活动，或缩短停留时间",
+                )
+            )
+        if span > constraints.daily_minutes:
             issues.append(
                 VerificationIssue(
                     level="error",
                     day_index=day.day_index,
                     rule="daily_time_overrun",
                     detail=(
-                        f"第 {day.day_index} 天预计占用 {used} 分钟，"
-                        f"超出可用时间 {daily_limit} 分钟（含通勤 {day.commute_minutes} 分钟）"
+                        f"第 {day.day_index} 天时间轴跨度 {span} 分钟，"
+                        f"超出可用时间 {constraints.daily_minutes} 分钟"
                     ),
                     suggestion="删减一个景点，或缩短单个景点的停留时间",
                 )

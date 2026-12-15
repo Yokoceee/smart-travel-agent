@@ -17,7 +17,11 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from src.agents import TripPlanner  # noqa: E402
-from src.agents.render import render_plan  # noqa: E402
+from src.agents.render import (  # noqa: E402
+    KIND_LABEL,
+    WEEKDAYS,  # noqa: E402
+    render_plan,
+)
 from src.config import load_settings  # noqa: E402
 from src.schemas import HardConstraints  # noqa: E402
 
@@ -166,7 +170,9 @@ def render_result(result) -> None:
         ["📅 行程", "🏨 住宿", "🗺️ 地图", "💰 预算", "✏️ 局部调整", "🔍 Agent Trace"]
     )
     with tab_plan:
-        st.markdown(render_plan(result.plan, result.verification))
+        render_itinerary(result)
+        with st.expander("查看纯文本版（便于复制）"):
+            st.markdown(render_plan(result.plan, result.verification))
         render_export(result)
     with tab_hotel:
         render_hotels(result)
@@ -178,6 +184,47 @@ def render_result(result) -> None:
         render_adjust(result)
     with tab_trace:
         render_trace(result)
+
+
+def render_itinerary(result) -> None:
+    """按天展示行程。景点带缩略图，看起来直观一些。"""
+    attr_map = {a.id: a for a in result.attractions}
+    for day in result.plan.days:
+        weekday = WEEKDAYS[day.date.weekday()]
+        st.markdown(f"### Day {day.day_index} · {day.date} {weekday}")
+        if day.notes:
+            st.caption(day.notes)
+
+        for item in day.items:
+            attr = attr_map.get(item.attraction_id or "")
+            image = attr.images[0] if attr and attr.images else None
+            if image:
+                col_img, col_text = st.columns([1, 4])
+                with col_img:
+                    st.image(image, use_container_width=True)
+                with col_text:
+                    _render_item(item)
+            else:
+                _render_item(item)
+
+        st.caption(
+            f"当日小计 ¥{day.total_cost_min}~{day.total_cost_max}"
+            f"　·　通勤约 {day.commute_minutes} 分钟"
+        )
+        st.divider()
+
+
+def _render_item(item) -> None:
+    label = KIND_LABEL.get(item.kind, item.kind)
+    cost = f"　¥{item.cost_min}~{item.cost_max}" if item.cost_max else ""
+    st.markdown(
+        f"**{item.start_time.strftime('%H:%M')}-{item.end_time.strftime('%H:%M')}**"
+        f"　`{label}`　**{item.title}**{cost}"
+    )
+    if item.reason:
+        st.caption(item.reason)
+    if item.notes:
+        st.caption(f"提示：{item.notes}")
 
 
 def render_hotels(result) -> None:
@@ -217,6 +264,9 @@ def render_hotels(result) -> None:
                 if hotel.nearby_landmark:
                     meta.append(hotel.nearby_landmark)
                 st.markdown(" · ".join(meta))
+
+                if hotel.highlights:
+                    st.markdown(" ".join(f"`{h}`" for h in hotel.highlights))
 
                 if hotel.address:
                     st.caption(f"地址：{hotel.address}")

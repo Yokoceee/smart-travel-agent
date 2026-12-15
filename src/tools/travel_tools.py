@@ -31,6 +31,7 @@ def _attraction_brief(a) -> dict[str, Any]:
         "opening_hours": a.opening_hours,
         "closed_days": a.closed_days,
         "suggest_duration_min": a.suggest_duration_min,
+        "image": a.images[0] if a.images else None,
     }
 
 

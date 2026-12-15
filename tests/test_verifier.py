@@ -29,12 +29,19 @@ def make_constraints(**kwargs) -> HardConstraints:
     return HardConstraints(**{**base, **kwargs})
 
 
-def make_item(kind="attraction", minutes=120, attraction_id=None, cost=0) -> PlanItem:
+def make_item(
+    kind="attraction",
+    minutes=120,
+    attraction_id=None,
+    cost=0,
+    start: time = time(9, 0),
+    end: time = time(11, 0),
+) -> PlanItem:
     return PlanItem(
         kind=kind,
         title="测试项",
-        start_time=time(9, 0),
-        end_time=time(11, 0),
+        start_time=start,
+        end_time=end,
         duration_min=minutes,
         attraction_id=attraction_id,
         cost_min=cost,
@@ -76,13 +83,39 @@ def make_attraction(**kwargs) -> Attraction:
 
 class TestDailyTime:
     def test_passes_within_limit(self):
-        report = verify_plan(make_plan([make_item(minutes=300)], commute=100), make_constraints())
+        # 9:00-16:00，跨度 420 分钟，在 540 上限内
+        items = [make_item(minutes=420, start=time(9, 0), end=time(16, 0))]
+        report = verify_plan(make_plan(items), make_constraints())
         assert report.passed
 
     def test_detects_overrun(self):
-        report = verify_plan(make_plan([make_item(minutes=400)], commute=200), make_constraints())
+        # 跨度 600 分钟，超过 540 上限
+        items = [make_item(minutes=600, start=time(9, 0), end=time(19, 0))]
+        report = verify_plan(make_plan(items), make_constraints())
         assert not report.passed
         assert any(i.rule == "daily_time_overrun" for i in report.issues)
+
+    def test_transfer_not_double_counted(self):
+        """回归用例：交通已经作为 transfer 项排在时间轴上，
+        不能再把 commute_minutes 加上去，否则通勤会被算两遍。"""
+        items = [
+            make_item(kind="transfer", minutes=30, start=time(9, 0), end=time(9, 30)),
+            make_item(minutes=180, start=time(9, 30), end=time(12, 30)),
+        ]
+        # commute_minutes 恰好等于 transfer 之和，旧算法会算成 240 分钟并误判
+        plan = make_plan(items, commute=30)
+        report = verify_plan(plan, make_constraints())
+        assert report.passed, report.feedback_text()
+
+    def test_detects_too_early_start(self):
+        items = [make_item(start=time(7, 0), end=time(10, 0))]
+        report = verify_plan(make_plan(items), make_constraints())
+        assert any(i.rule == "starts_too_early" for i in report.issues)
+
+    def test_detects_too_late_end(self):
+        items = [make_item(start=time(16, 0), end=time(21, 0))]
+        report = verify_plan(make_plan(items), make_constraints())
+        assert any(i.rule == "ends_too_late" for i in report.issues)
 
 
 class TestBudget:
@@ -149,7 +182,8 @@ class TestPace:
 
 class TestFeedback:
     def test_feedback_text_mentions_rules(self):
-        plan = make_plan([make_item(minutes=400)], commute=200)
+        items = [make_item(minutes=600, start=time(9, 0), end=time(19, 0))]
+        plan = make_plan(items)
         report = verify_plan(plan, make_constraints())
         assert "daily_time_overrun" in report.feedback_text()
 
