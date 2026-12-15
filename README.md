@@ -90,6 +90,14 @@ Copy-Item .env.example .env
 
 ## 使用
 
+### 一键启动（推荐）
+
+双击项目根目录的 **`start.bat`**。它会自动打开浏览器，关掉窗口即停止服务。
+
+> 该文件必须是 CRLF 换行且只含 ASCII 字符。批处理里混入中文时，
+> cmd 用的代码页与 `chcp 65001` 的生效时机不一致，会把命令行从中间截断，
+> 报出 "is not recognized as an internal or external command" 之类的错。
+
 ### 验证链路
 
 ```powershell
