@@ -40,6 +40,7 @@ from .nodes import (
     build_attraction_node,
     build_finalize_node,
     build_hotel_node,
+    build_intake_node,
     build_planner_node,
     build_verifier_node,
     build_weather_node,
@@ -61,6 +62,7 @@ class TripResult:
     hotels: list[Hotel] = field(default_factory=list)
     trace: dict[str, Any] = field(default_factory=dict)
     spans: list[dict[str, Any]] = field(default_factory=list)
+    log_path: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     profile: UserProfile | None = None
@@ -69,6 +71,7 @@ class TripResult:
 
 def build_graph(rt: Runtime):
     graph = StateGraph(TripState)
+    graph.add_node("intake", build_intake_node(rt))
     graph.add_node("attraction", build_attraction_node(rt))
     graph.add_node("weather", build_weather_node(rt))
     graph.add_node("hotel", build_hotel_node(rt))
@@ -76,8 +79,11 @@ def build_graph(rt: Runtime):
     graph.add_node("verifier", build_verifier_node(rt))
     graph.add_node("finalize", build_finalize_node(rt))
 
+    # 入口先做需求解析，把自然语言里的条件固化进 constraints，
+    # 三个下游 Agent 才能读到同一份、已解析过的条件。
+    graph.add_edge(START, "intake")
     for name in ("attraction", "weather", "hotel"):
-        graph.add_edge(START, name)
+        graph.add_edge("intake", name)
         graph.add_edge(name, "planner")  # 三条边汇聚到 planner，构成扇入
 
     graph.add_edge("planner", "verifier")
@@ -105,6 +111,8 @@ class TripPlanner:
         self.providers = providers or build_providers(self.settings)
         self.llm = LLM(self.settings)
         self.toolkit = build_toolkit(self.providers, city=city)
+        # 最近一次运行的日志路径。失败时界面靠它告诉用户去哪儿查。
+        self.last_log_path: str | None = None
 
     def plan(
         self,
@@ -150,27 +158,31 @@ class TripPlanner:
             "events": [],
             "errors": [],
         }
-        if progress is None:
-            final_state = graph.invoke(initial, config=self._graph_config())
-        else:
-            final_state = dict(initial)
-            for chunk in graph.stream(initial, config=self._graph_config(), stream_mode="updates"):
-                for node_name, update in chunk.items():
-                    if isinstance(update, dict):
-                        for key, value in update.items():
-                            # events / errors 用 operator.add 作为 reducer，需要累积
-                            if key in ("events", "errors") and isinstance(value, list):
-                                final_state.setdefault(key, [])
-                                final_state[key] = [*final_state[key], *value]
-                            else:
-                                final_state[key] = value
-                    with contextlib.suppress(Exception):
-                        progress(node_name, update, tracer.to_dicts())
+        try:
+            if progress is None:
+                final_state = graph.invoke(initial, config=self._graph_config())
+            else:
+                final_state = dict(initial)
+                for chunk in graph.stream(
+                    initial, config=self._graph_config(), stream_mode="updates"
+                ):
+                    for node_name, update in chunk.items():
+                        if isinstance(update, dict):
+                            for key, value in update.items():
+                                # events / errors 用 operator.add，需要累积
+                                if key in ("events", "errors") and isinstance(value, list):
+                                    final_state.setdefault(key, [])
+                                    final_state[key] = [*final_state[key], *value]
+                                else:
+                                    final_state[key] = value
+                        with contextlib.suppress(Exception):
+                            progress(node_name, update, tracer.to_dicts())
+        except Exception:
+            # 失败也必须落日志，否则用户拿不到任何排查线索
+            self._save_trace(tracer)
+            raise
 
-        if self.settings.trace_enabled:
-            from ..config import RUNS_DIR
-
-            tracer.save(RUNS_DIR)
+        log_path = self._save_trace(tracer)
         langfuse_flush()
 
         weather = None
@@ -210,6 +222,7 @@ class TripPlanner:
             hotels=[Hotel.model_validate(h) for h in final_state.get("hotels", [])],
             trace=tracer.summary(),
             spans=tracer.to_dicts(),
+            log_path=log_path,
             events=list(final_state.get("events") or []),
             errors=list(final_state.get("errors") or []),
             profile=profile,
@@ -221,6 +234,16 @@ class TripPlanner:
         """装配 LangGraph 运行配置。Langfuse 不可用时返回空配置，不影响运行。"""
         handler = get_callback_handler()
         return {"callbacks": [handler]} if handler is not None else {}
+
+    def _save_trace(self, tracer: Tracer) -> str | None:
+        """把 trace 落盘（JSON + 可读日志），返回日志文件路径。"""
+        if not self.settings.trace_enabled:
+            return None
+        from ..config import RUNS_DIR
+
+        tracer.save(RUNS_DIR)
+        self.last_log_path = str(tracer.save_log(RUNS_DIR))
+        return self.last_log_path
 
     def replan_day(
         self,
@@ -261,10 +284,7 @@ class TripPlanner:
             weather=result.weather,
         )
 
-        if self.settings.trace_enabled:
-            from ..config import RUNS_DIR
-
-            tracer.save(RUNS_DIR)
+        replan_log = self._save_trace(tracer) or result.log_path
 
         return TripResult(
             plan=plan,
@@ -274,6 +294,7 @@ class TripPlanner:
             hotels=result.hotels,
             trace=tracer.summary(),
             spans=tracer.to_dicts(),
+            log_path=replan_log,
             events=[
                 *result.events,
                 {

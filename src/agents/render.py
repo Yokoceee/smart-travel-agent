@@ -59,9 +59,14 @@ def render_plan(plan: TripPlan, report: VerificationReport | None = None) -> str
         lines.append("## 住宿推荐")
         for hotel in plan.hotel_recommendations:
             price = hotel.price.raw if hotel.price else "价格未知"
-            lines.append(f"- **{hotel.name}**（{hotel.star or '档位未知'}，{price}）")
+            mark = "【行程采用】" if hotel.id == plan.chosen_hotel_id else ""
+            lines.append(f"- **{hotel.name}**{mark}（{hotel.star or '档位未知'}，{price}）")
             if hotel.nearby_landmark:
                 lines.append(f"  - 位置：{hotel.nearby_landmark}")
+            if hotel.price:
+                lines.append(f"  - 价格档位：{hotel.price.min}~{hotel.price.max} 元/晚")
+            if hotel.detail_url:
+                lines.append(f"  - [飞猪详情]({hotel.detail_url})")
             if hotel.recommend_reason:
                 lines.append(f"  - {hotel.recommend_reason}")
 

@@ -19,6 +19,9 @@ data/memory.db
 data/*.log
 *.log
 
+# 临时脚本
+tmp_*.py
+
 # 编辑器
 .vscode/
 .idea/

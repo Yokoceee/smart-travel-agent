@@ -48,6 +48,8 @@ def _hotel_brief(h) -> dict[str, Any]:
         "lat": round(h.location.lat, 6),
         "lng": round(h.location.lng, 6),
         "nearby_landmark": h.nearby_landmark,
+        "image": h.images[0] if h.images else None,
+        "detail_url": h.detail_url,
     }
 
 
@@ -118,6 +120,11 @@ def build_toolkit(providers: Providers, *, city: str = "") -> TravelToolkit:
             sort=sort or None,
             limit=max(1, min(limit, 20)),
         )
+        if max_price and not sort:
+            # 数据源的默认排序把便宜酒店排在前面，模型容易直接挑最便宜的那家。
+            # 用户给了预算就是想花在这个区间，所以按价格从高到低重排候选，
+            # 让贴近预算上限的选项先出现。不额外发请求。
+            items.sort(key=lambda h: -(h.price.min if h.price else 0))
         return _dumps([_hotel_brief(h) for h in items])
 
     @tool

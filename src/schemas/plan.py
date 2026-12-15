@@ -88,6 +88,7 @@ class TripPlan(BaseModel):
     days: list[DayPlan] = Field(default_factory=list)
 
     hotel_recommendations: list[Hotel] = Field(default_factory=list)
+    chosen_hotel_id: str | None = None  # 行程实际采用的那一家
     total_cost_min: int = 0
     total_cost_max: int = 0
 

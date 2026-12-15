@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import sys
-from datetime import date, time, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -22,16 +22,6 @@ from src.config import load_settings  # noqa: E402
 from src.schemas import HardConstraints  # noqa: E402
 
 st.set_page_config(page_title="智能旅行助手", page_icon="🧭", layout="wide")
-
-PHYSICAL_LABELS = {
-    "relaxed": "轻松（每天最多 2 个景点）",
-    "normal": "适中（每天最多 3 个景点）",
-    "intense": "紧凑（每天最多 4 个景点）",
-}
-
-
-def _split(text: str) -> list[str]:
-    return [x.strip() for x in text.replace("、", ",").split(",") if x.strip()]
 
 
 def render_sidebar() -> tuple[HardConstraints, str, str]:
@@ -55,21 +45,6 @@ def render_sidebar() -> tuple[HardConstraints, str, str]:
         with col2:
             budget_hotel = st.number_input("每晚住宿（元）", min_value=0, value=800, step=100)
 
-        start_h, end_h = st.slider(
-            "每日可用时段",
-            min_value=6,
-            max_value=23,
-            value=(9, 20),
-            format="%d 点",
-        )
-
-        physical = st.radio(
-            "体力档位",
-            options=list(PHYSICAL_LABELS),
-            format_func=lambda k: PHYSICAL_LABELS[k],
-            index=1,
-        )
-
         commute = st.selectbox(
             "交通偏好",
             options=["transit", "walking", "driving"],
@@ -80,15 +55,17 @@ def render_sidebar() -> tuple[HardConstraints, str, str]:
             }.get,
         )
 
-        companions = st.multiselect("同行人", ["老人", "儿童", "婴儿", "孕妇"], default=[])
         preferences = st.multiselect(
             "偏好",
             ["自然风光", "人文历史", "主题乐园", "博物馆", "美食", "小众"],
             default=["自然风光", "人文历史"],
         )
-        must_visit = st.text_input("必去（逗号分隔）", value="")
-        avoid = st.text_input("不去（逗号分隔）", value="")
         hotel_near = st.text_input("希望住得靠近", value="")
+
+        st.caption(
+            "同行人、体力节奏、几点出门、必去和忌口这些，直接写在下面的描述里就行，"
+            "Agent 会自己解析。"
+        )
 
         st.divider()
         user_id = st.text_input(
@@ -106,16 +83,10 @@ def render_sidebar() -> tuple[HardConstraints, str, str]:
         destination=destination.strip() or "杭州",
         start_date=start_date,
         end_date=end_date,
-        daily_start_time=time(int(start_h), 0),
-        daily_end_time=time(int(end_h), 0),
         budget_total=int(budget_total) or None,
         budget_hotel_per_night=int(budget_hotel) or None,
-        physical_level=physical,
         commute_mode=commute,
-        companions=companions,
         preferences=preferences,
-        must_visit=_split(must_visit),
-        avoid=_split(avoid),
         hotel_near_poi=hotel_near.strip() or None,
     )
     return constraints, settings.data_mode, user_id.strip()
@@ -142,21 +113,21 @@ def main() -> None:
         settings = dataclasses.replace(load_settings(), data_mode=data_mode)
         planner = TripPlanner(settings)
 
-        with st.status("Agent 正在工作…", expanded=True) as status:
-            log_box = st.container()
-            written = {"n": 0}
+        # 状态区只显示当前这一步；完整过程写进 data/runs/<run_id>.log，出错时可回查。
+        status_slot = st.empty()
+        counter = {"n": 0}
 
-            def on_progress(_node: str, _update: dict, spans: list[dict]) -> None:
-                # spans 是累积的，只渲染新增部分
-                while written["n"] < len(spans):
-                    span = spans[written["n"]]
-                    written["n"] += 1
-                    icon = {"tool": "🔧", "llm": "🧠", "verify": "✅"}.get(span["kind"], "▸")
-                    with log_box:
-                        st.markdown(
-                            f"`{span['agent']}` {icon} **{span['name']}** · {span['duration_ms']}ms"
-                        )
+        def on_progress(_node: str, _update: dict, spans: list[dict]) -> None:
+            if len(spans) <= counter["n"]:
+                return
+            counter["n"] = len(spans)
+            span = spans[-1]
+            icon = {"tool": "🔧", "llm": "🧠", "verify": "✅"}.get(span["kind"], "▸")
+            status_slot.info(
+                f"{icon} **{span['agent']}** · {span['name']}　（已执行 {len(spans)} 步）"
+            )
 
+        with st.status("Agent 正在工作…", expanded=False) as status:
             try:
                 result = planner.plan(
                     request,
@@ -168,6 +139,8 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 status.update(label=f"规划失败：{exc}", state="error")
                 st.exception(exc)
+                if planner.last_log_path:
+                    st.error(f"完整执行日志已保存到：{planner.last_log_path}")
                 return
 
             summary = (
@@ -175,6 +148,7 @@ def main() -> None:
                 f"耗时 {result.trace.get('total_ms', 0) / 1000:.1f}s"
             )
             status.update(label=summary, state="complete", expanded=False)
+            status_slot.empty()
 
         st.session_state["result"] = result
         st.session_state["constraints"] = constraints
@@ -188,12 +162,14 @@ def main() -> None:
 
 
 def render_result(result) -> None:
-    tab_plan, tab_map, tab_budget, tab_adjust, tab_trace = st.tabs(
-        ["📅 行程", "🗺️ 地图", "💰 预算", "✏️ 局部调整", "🔍 Agent Trace"]
+    tab_plan, tab_hotel, tab_map, tab_budget, tab_adjust, tab_trace = st.tabs(
+        ["📅 行程", "🏨 住宿", "🗺️ 地图", "💰 预算", "✏️ 局部调整", "🔍 Agent Trace"]
     )
     with tab_plan:
         st.markdown(render_plan(result.plan, result.verification))
         render_export(result)
+    with tab_hotel:
+        render_hotels(result)
     with tab_map:
         render_map(result)
     with tab_budget:
@@ -202,6 +178,52 @@ def render_result(result) -> None:
         render_adjust(result)
     with tab_trace:
         render_trace(result)
+
+
+def render_hotels(result) -> None:
+    """住宿单独一栏：图片、价格、位置、通勤、推荐理由。"""
+    hotels = result.plan.hotel_recommendations
+    if not hotels:
+        st.warning("本次没有检索到酒店候选。")
+        return
+
+    chosen = result.plan.chosen_hotel_id
+    st.caption(
+        f"共 {len(hotels)} 家候选，标「行程采用」的那家计入预算。"
+        "价格是飞猪返回的档位区间（¥5xx 表示 500-599 元）。"
+    )
+
+    for hotel in hotels:
+        with st.container(border=True):
+            col_img, col_info = st.columns([1, 3])
+            with col_img:
+                if hotel.images:
+                    st.image(hotel.images[0], use_container_width=True)
+                else:
+                    st.caption("暂无图片")
+            with col_info:
+                title = hotel.name
+                if hotel.id == chosen:
+                    title = f"✅ {title}　（行程采用）"
+                st.subheader(title)
+
+                meta = []
+                if hotel.star:
+                    meta.append(hotel.star)
+                if hotel.price:
+                    meta.append(f"{hotel.price.raw}（{hotel.price.min}~{hotel.price.max} 元/晚）")
+                else:
+                    meta.append("价格未知")
+                if hotel.nearby_landmark:
+                    meta.append(hotel.nearby_landmark)
+                st.markdown(" · ".join(meta))
+
+                if hotel.address:
+                    st.caption(f"地址：{hotel.address}")
+                if hotel.recommend_reason:
+                    st.write(hotel.recommend_reason)
+                if hotel.detail_url:
+                    st.markdown(f"[在飞猪查看详情]({hotel.detail_url})")
 
 
 def render_export(result) -> None:

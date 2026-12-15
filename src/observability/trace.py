@@ -163,6 +163,39 @@ class Tracer:
         )
         return path
 
+    def save_log(self, directory: Path) -> Path:
+        """写一份人能直接读的执行日志。
+
+        JSON 便于程序处理，但排查问题时人看的还是文本。
+        出错时把路径告诉用户，就能顺着日志找到是哪一步坏的。
+        """
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{self.run_id}.log"
+        lines = [
+            f"run_id     : {self.run_id}",
+            f"总耗时     : {self.total_ms} ms",
+            f"执行环节   : {len(self.spans)}",
+            "=" * 72,
+        ]
+        for span in self.spans:
+            mark = "✗" if span.status == "error" else " "
+            lines.append(
+                f"{mark} [{span.started_at}] {span.agent} | {span.kind} | "
+                f"{span.name} ({span.duration_ms}ms)"
+            )
+            if span.input:
+                lines.append(f"      in  : {span.input}")
+            if span.output:
+                lines.append(f"      out : {span.output}")
+        lines.append("=" * 72)
+        summary = self.summary()
+        lines.append(f"涉及 Agent : {', '.join(summary['agents'])}")
+        lines.append(f"调用工具   : {', '.join(summary['tools_called']) or '（无）'}")
+        lines.append(f"出错环节   : {', '.join(summary['errors']) or '（无）'}")
+
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return path
+
 
 class _Step:
     def __init__(self, tracer: Tracer, *, name: str, agent: str, kind: str) -> None:

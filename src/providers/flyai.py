@@ -24,6 +24,25 @@ class FlyAIError(RuntimeError):
     pass
 
 
+class FlyAIRiskControlError(FlyAIError):
+    """被飞猪风控拦截。
+
+    免费档对调用频率有风控，短时间大量请求会返回 403。
+    这不是代码问题，等一段时间会自动恢复；期间可切到离线数据源继续开发。
+    """
+
+
+def _raise_for_risk_control(stderr: str) -> None:
+    lowered = stderr.lower()
+    if "403" in stderr or "risk control" in lowered:
+        raise FlyAIRiskControlError(
+            "飞猪 MCP 被风控拦截（HTTP 403）。免费档对调用频率有限制，"
+            "通常是短时间请求过多所致，等待一段时间会自动恢复。\n"
+            "临时替代方案：把 DATA_MODE 设为 mock，用离线数据继续开发。\n"
+            f"原始信息：{stderr.strip()[:200]}"
+        )
+
+
 def _resolve_cli() -> list[str]:
     """定位 CLI 入口。优先直接跑 bundle，避免 Windows 的 .cmd 包装与执行策略问题。"""
     bundle = NODE_MODULES / "@fly-ai" / "flyai-cli" / "dist" / "flyai-bundle.cjs"
@@ -49,6 +68,7 @@ def _run(args: list[str]) -> dict:
     )
     stdout = (proc.stdout or "").strip()
     if not stdout:
+        _raise_for_risk_control(proc.stderr or "")
         raise FlyAIError(
             f"flyai 无输出 (exit={proc.returncode}): {(proc.stderr or '').strip()[:300]}"
         )

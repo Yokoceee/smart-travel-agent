@@ -31,6 +31,7 @@ from ..schemas import (
     WeatherBundle,
 )
 from ..tools import TravelToolkit
+from .intake import parse_constraints
 from .models import (
     AttractionSelection,
     HotelSelection,
@@ -89,6 +90,38 @@ def _constraints(state: dict[str, Any]) -> HardConstraints:
 
 def _dry_run_banner(settings: Settings) -> str:
     return "" if settings.use_real_data else "（当前为离线 mock 数据）"
+
+
+# --------------------------------------------------------------------------
+# 入口节点：需求解析
+# --------------------------------------------------------------------------
+
+
+def build_intake_node(rt: Runtime) -> Callable[[dict], dict]:
+    """把用户的自然语言需求解析成结构化硬性条件。
+
+    侧边栏只保留目的地、日期、预算这类必须先确定的字段；
+    同行人、体力、每日时段等由用户用自己的话讲，在这里统一解析。
+    """
+
+    def intake_node(state: dict[str, Any]) -> dict[str, Any]:
+        request = state.get("request", "")
+        if not request.strip():
+            return {"events": []}
+
+        with rt.tracer.step(name="需求解析", agent="编排器", kind="llm") as span:
+            span.set_input(request)
+            overrides = parse_constraints(rt.llm, request)
+            merged, notes = overrides.apply_to(state["constraints"])
+
+        if not notes:
+            return {"events": [{"agent": "编排器", "text": "需求中没有额外条件，沿用侧边栏设置"}]}
+        return {
+            "constraints": merged,
+            "events": [{"agent": "编排器", "text": f"从需求中解析出：{'；'.join(notes)}"}],
+        }
+
+    return intake_node
 
 
 # --------------------------------------------------------------------------
@@ -355,7 +388,11 @@ def _hotel_prompt(rt: Runtime, c: HardConstraints, anchors: list[str], profile: 
 
 {_dry_run_banner(rt.settings)}
 
-请挑选 3 个左右的酒店候选，覆盖不同价位档，并说明推荐理由。"""
+请挑选 3 家酒店候选并说明推荐理由。挑选原则：
+1. 必须在预算范围内；预算充足时优先推荐接近预算上限的高性价比选择，
+   不要一味挑最便宜的——用户给预算就是要花在这个区间。
+2. 三家之间要有差异（位置、档次、风格），方便用户权衡。
+3. 价格是脱敏档位（¥5xx 表示 500-599 元），判断是否超预算时按档位下沿比较。"""
 
 
 def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list[Hotel]:
@@ -401,6 +438,8 @@ def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list
                 rating=raw.get("rating"),
                 nearby_landmark=raw.get("nearby_landmark"),
                 recommend_reason=pick.reason,
+                images=[raw["image"]] if raw.get("image") else [],
+                detail_url=raw.get("detail_url"),
                 source={"provider": "fliggy", "raw_id": pick.id},
             )
         )
@@ -611,20 +650,26 @@ def _to_trip_plan(
             )
         )
 
-    chosen = [hotel_map[h] for h in out.chosen_hotel_ids if h in hotel_map]
-    if not chosen:
-        chosen = hotels[:3]
+    # 全部候选都保留给用户看，只有排序第一的那家进入预算计算。
+    hotel_recommendations = list(hotels)
+    valid_chosen = [h for h in out.chosen_hotel_ids if h in hotel_map]
+    chosen_id = valid_chosen[0] if valid_chosen else (hotels[0].id if hotels else None)
+    if chosen_id:
+        # 把采用的这家排到最前面，界面按顺序展示
+        hotel_recommendations.sort(key=lambda h: 0 if h.id == chosen_id else 1)
+    chosen = [h for h in hotel_recommendations if h.id == chosen_id]
 
     nights = max(1, c.day_count - 1)
-    hotel_cost_min = sum((h.price.min if h.price else 0) for h in chosen[:1]) * nights
-    hotel_cost_max = sum((h.price.max if h.price else 0) for h in chosen[:1]) * nights
+    hotel_cost_min = sum((h.price.min if h.price else 0) for h in chosen) * nights
+    hotel_cost_max = sum((h.price.max if h.price else 0) for h in chosen) * nights
 
     return TripPlan(
         destination=rt.city,
         start_date=c.start_date,
         end_date=c.end_date,
         days=days,
-        hotel_recommendations=chosen,
+        hotel_recommendations=hotel_recommendations,
+        chosen_hotel_id=chosen_id,
         total_cost_min=sum(d.total_cost_min for d in days) + hotel_cost_min,
         total_cost_max=sum(d.total_cost_max for d in days) + hotel_cost_max,
         summary=out.summary,
