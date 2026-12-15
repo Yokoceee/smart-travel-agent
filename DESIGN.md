@@ -146,8 +146,10 @@ src/
   schemas/             数据契约（Pydantic）
   providers/           数据源实现（base/flyai/amap/openmeteo/composite/mock/mcp_stdio）
   tools/               暴露给 LLM 的工具（模式 A）
-  agents/              四个 Agent + State + Graph + 校验器
-  observability/       trace 采集与落盘
+  agents/              四个 Agent + State + Graph + 校验器 + 局部重规划
+  memory/              SQLite 画像 / 对话 / 语义记忆 + 写入策略
+  export/              .ics 日历与 Markdown
+  observability/       自研 trace + 可选 Langfuse
   ui/                  Streamlit 应用
 scripts/               环境搭建、链路验证、命令行运行、调试工具
 tests/                 单元测试
@@ -166,16 +168,23 @@ data/                  缓存与运行记录（gitignore）
 | 四个 Agent + LangGraph 图 | 完成 | 端到端运行，96 个 span，0 错误 |
 | 校验器 | 完成 | `tests/test_verifier.py` |
 | 观测（trace） | 完成 | 落盘 `data/runs/` |
-| Streamlit 界面 | 完成 | 四个标签页 |
-| 单元测试 | 30 项通过 | `uv run pytest` |
+| Streamlit 界面 | 完成 | 五个标签页 |
+| 记忆（画像 / 对话 / 语义） | 完成 | `tests/test_memory.py` |
+| 导出（.ics / Markdown） | 完成 | `tests/test_export.py` |
+| 局部重规划 | 完成 | 只重排指定一天，其余不动 |
+| Langfuse 接入（可选） | 完成 | 未配置时自动降级 |
+| 单元测试 | 58 项通过 | `uv run pytest` |
 
 实测一次「杭州 3 天」规划：景点 Agent 检索 71 个候选、调用工具 22 次；
 住宿 Agent 检索 24 个候选、调用工具 16 次；第一版行程被校验器拦下（3 个错误），
 第二版修正后通过。总耗时约 109 秒。
 
-### 未实现（后续可扩展）
+带记忆的一次「杭州 2 天」规划：从用户一句话里提取出
+「偏好 自然风光/博物馆」「不吃辣」「体力档位 轻松」，写入画像并导出
+Markdown 与 .ics。69 个 span，0 错误。
 
-- 记忆模块（用户画像、对话历史、语义记忆）—— 目前每次规划都是无状态的
-- Langfuse 接入 —— 当前只有自研 trace
-- 导出（.ics 日历 / PDF）
-- 局部重规划（只重排某一天）
+### 构建过程中修掉的 Windows 特有问题
+
+`Path.write_text` 在 Windows 上会把 `\n` 自动翻译成 `\r\n`。导出 .ics 时我们本来
+就写了 `\r\n`，于是变成 `\r\r\n`，违反 RFC 5545，部分日历客户端会拒绝导入。
+修法是写入时显式 `newline=""` 关闭翻译，并加了回归测试。

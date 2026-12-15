@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 from ..schemas import TripPlan
 
@@ -95,3 +96,16 @@ def to_ics(plan: TripPlan, *, calendar_name: str | None = None) -> str:
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(_fold(line) for line in lines) + "\r\n"
+
+
+def write_ics(plan: TripPlan, path: Path | str) -> Path:
+    """写入 .ics 文件。
+
+    必须用 newline="" 打开：否则 Windows 上 Python 会把我们已经写好的 \r\n
+    再翻译一次变成 \r\r\n，产生不符合 RFC 5545 的文件，部分日历客户端会拒绝导入。
+    """
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        fh.write(to_ics(plan))
+    return out

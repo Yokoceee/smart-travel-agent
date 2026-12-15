@@ -103,11 +103,11 @@ def main() -> int:
             print(f"本次新增记忆：{'、'.join(result.profile_changes)}")
 
     if args.export:
-        from src.export import to_ics, write_markdown
+        from src.export import write_ics, write_markdown
 
         md_path = write_markdown(result.plan, result.verification)
         ics_path = md_path.with_suffix(".ics")
-        ics_path.write_text(to_ics(result.plan), encoding="utf-8")
+        write_ics(result.plan, ics_path)
         print()
         print(f"已导出：{md_path}")
         print(f"已导出：{ics_path}")

@@ -123,8 +123,10 @@ uv run python scripts\probe_amap.py        # 探测高德各接口的返回结�
 
 ## 可观测性
 
-每次规划都会把完整执行链路落盘到 `data/runs/<run_id>.json`，
-记录每个 span 的 Agent、工具、输入输出、耗时与状态。
+分两套，分工不同：
+
+**自研 trace（演示用）**——每次规划都会把完整执行链路落盘到
+`data/runs/<run_id>.json`，记录每个 span 的 Agent、工具、输入输出、耗时与状态。
 
 界面的 Agent Trace 标签页按业务语义展示协作链路，例如：
 
@@ -137,6 +139,59 @@ uv run python scripts\probe_amap.py        # 探测高德各接口的返回结�
 [计划生成 Agent] 生成第 2 版行程，共 3 天，预估花费 3255~4061 元
 [校验器] 校验通过，发现 0 个错误、0 个提醒
 ```
+
+**Langfuse（开发期排查用，可选）**——装上并配好密钥后自动接入：
+
+```powershell
+uv sync --extra langfuse
+# 然后 .env 里填 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST
+```
+
+未安装或未配置时自动降级，不影响主链路。
+
+## 记忆
+
+四层记忆，分工明确：
+
+| 层 | 内容 | 存储 | 生命周期 |
+|---|---|---|---|
+| 工作记忆 | 当前行程草稿与图状态 | LangGraph State | 单次运行 |
+| 对话历史 | 多轮消息，滑动窗口 + 摘要压缩 | SQLite | 单会话 |
+| 长期画像 | 常驻城市、偏好、忌口、同行人、消费档 | SQLite | 跨会话 |
+| 语义记忆 | 历史偏好条目，可检索 | SQLite | 跨会话 |
+
+传入 `--user`（命令行）或在侧边栏填「用户 ID」（界面）即启用。画像会被
+渲染成文本注入三个 Agent 的提示词，规划结束后再更新画像。
+
+**写入策略是这里最关键的设计。** 不是所有对话都写进长期记忆——把一次性信息
+（这次去杭州、这次预算 5000）也记下来，画像很快会被噪音污染，越用越不准。
+所以有一个独立的抽取步骤判断「这条信息是否稳定且可复用」，只在明确表达时才记。
+
+```powershell
+uv run python scripts\run_plan.py --user demo-user --request "不喜欢人多，不吃辣"
+```
+
+## 导出
+
+行程可导出为 **Markdown** 和 **.ics 日历**（可直接导入手机日历）。
+
+```powershell
+uv run python scripts\run_plan.py --export
+```
+
+界面里也有下载按钮。.ics 的时间使用浮动时间，且写入时用 `newline=""` 关闭
+Windows 的换行翻译——否则会写出 `\r\r\n`，违反 RFC 5545 导致部分客户端拒绝导入。
+
+## 局部重规划
+
+用户说「第二天太赶了」时，不必整趟重新生成——那样第一天和第三天都会变。
+局部重规划只重排指定的一天：
+
+```powershell
+uv run python scripts\run_plan.py --replan-day 2 --feedback "太赶了，去掉一个景点"
+```
+
+界面对应「✏️ 局部调整」标签页。
 
 ## 已知限制
 
@@ -178,11 +233,21 @@ src/
     nodes.py             四个 Agent + 校验 + 收尾节点
     verifier.py          确定性可行性校验
     graph.py             编排图与对外入口
+    replan.py            局部重规划（只改一天）
     render.py            行程渲染
-  observability/         trace 采集与落盘
+  memory/
+    store.py             SQLite 持久化（画像 / 对话 / 记忆 / 历史行程）
+    profile.py           长期用户画像与合并规则
+    conversation.py      滑动窗口 + 摘要压缩
+    extractor.py         写入策略：判断什么值得长期记住
+  export/
+    ics.py               .ics 日历
+    markdown.py          Markdown
+  observability/
+    trace.py             自研 trace 采集与落盘
+    langfuse_sink.py     可选 Langfuse 接入（未配置时自动降级）
   ui/app.py              Streamlit 界面
 scripts/                 环境搭建、链路验证、命令行运行、调试工具
 tests/                   单元测试
 data/                    缓存与运行记录（gitignore）
 ```
-

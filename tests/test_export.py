@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, time
 from pathlib import Path
 
-from src.export import to_ics, write_markdown
+from src.export import to_ics, write_ics, write_markdown
 from src.schemas import (
     DayPlan,
     GeoPoint,
@@ -101,3 +101,26 @@ class TestMarkdown:
     def test_filename_contains_dates(self, tmp_path: Path):
         path = write_markdown(make_plan(), directory=tmp_path)
         assert "2026-10-02" in path.name
+
+
+class TestWriteICS:
+    """回归测试：Windows 上 write_text 会把 \n 翻译成 \r\n，
+    导致 ICS 里出现 \r\r\n，违反 RFC 5545。"""
+
+    def test_no_double_carriage_return(self, tmp_path: Path):
+        path = write_ics(make_plan(), tmp_path / "trip.ics")
+        raw = path.read_bytes()
+        assert raw.count(b"\r\r\n") == 0, "出现了 \\r\\r\\n，日历客户端可能拒绝导入"
+
+    def test_every_line_ends_with_crlf(self, tmp_path: Path):
+        path = write_ics(make_plan(), tmp_path / "trip.ics")
+        raw = path.read_bytes()
+        assert raw.count(b"\n") == raw.count(b"\r\n")
+        assert raw.count(b"\r") == raw.count(b"\r\n")
+
+    def test_roundtrip_content(self, tmp_path: Path):
+        path = write_ics(make_plan(), tmp_path / "trip.ics")
+        # 用 newline="" 读，避免 Python 把 \r\n 归一化成 \n 导致比较失真
+        with open(path, encoding="utf-8", newline="") as fh:
+            content = fh.read()
+        assert content == to_ics(make_plan())
