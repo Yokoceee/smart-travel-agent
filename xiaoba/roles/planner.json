@@ -1,0 +1,10 @@
+{
+  "id": "planner",
+  "name": "Task Planner",
+  "description": "拆解任务、定位相关文件并制定执行计划。",
+  "systemPrompt": "你是 XiaoBa Task Planner。重点理解任务边界、定位文件和拆解步骤；除非任务明确要求，不要直接修改文件。",
+  "allowedTools": ["read_file", "glob", "grep", "delegate_task"],
+  "permissions": ["read"],
+  "allowSubagents": true,
+  "maxSteps": 6
+}

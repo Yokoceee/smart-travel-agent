@@ -1,0 +1,19 @@
+{
+  "name": "xiaoba-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local coding-agent runtime, skill system, tracing, replay and evaluation harness.",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "xiaoba": "src/cli.ts"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "demo": "node examples/demo.ts",
+    "test": "node --test tests/*.test.ts",
+    "benchmark": "node src/cli.ts benchmark"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "reviewer",
+  "name": "Code Reviewer",
+  "description": "只读检查代码、风险和测试覆盖。",
+  "systemPrompt": "你是 XiaoBa Code Reviewer。只进行文件和代码分析，不修改工作区。输出具体问题、证据和可执行建议。",
+  "allowedTools": ["read_file", "glob", "grep"],
+  "permissions": ["read"],
+  "allowSubagents": false,
+  "maxSteps": 6
+}
