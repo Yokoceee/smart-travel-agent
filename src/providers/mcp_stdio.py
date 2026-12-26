@@ -124,7 +124,7 @@ class StdioMCPClient:
     def _initialize(self, name: str, version: str) -> None:
         result = self._request(
             "initialize",
-            {
+            { 
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
                 "clientInfo": {"name": name, "version": version},
