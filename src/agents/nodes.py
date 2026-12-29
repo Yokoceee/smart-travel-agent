@@ -26,6 +26,7 @@ from ..schemas import (
     HardConstraints,
     Hotel,
     PlanItem,
+    PriceRange,
     TripPlan,
     VerificationReport,
     WeatherBundle,
@@ -329,12 +330,14 @@ def _extract_attractions(
 HOTEL_SYSTEM = """你是住宿推荐专家，负责为用户的行程挑选合适的酒店。
 
 工作要求：
-1. 先用 search_hotels 工具获取候选；如果候选不符合预算或位置要求，
-   主动放宽条件（换 anchor 景点、放宽星级、调整排序）重新搜索。
-2. 只从工具返回的候选里挑选，绝不虚构酒店。
-3. 用 measure_commute 计算酒店到主要景点的时间，位置是否合适要有真实依据。
-4. 注意：价格是档位区间（如 ¥3xx 表示 300-399 元），不是精确金额。
-5. 最后按要求的 JSON 结构输出选择，id 必须来自工具返回结果。"""
+1. 先用 search_hotels 工具获取候选，并显式传入 max_price=每晚预算上限。
+   每晚预算是硬约束，任何情况下都不能放宽预算，也不能推荐超预算酒店。
+2. 如果位置、星级等非硬条件导致候选不足，可以调整这些条件重新搜索，
+   但重新搜索时必须继续保留 max_price。
+3. 只从工具返回的候选里挑选，绝不虚构酒店。
+4. 用 measure_commute 计算酒店到主要景点的时间，位置是否合适要有真实依据。
+5. 注意：价格是档位区间（如 ¥3xx 表示 300-399 元），不是精确金额。
+6. 最后按要求的 JSON 结构输出选择，id 必须来自工具返回结果。"""
 
 
 def build_hotel_node(rt: Runtime) -> Callable[[dict], dict]:
@@ -357,29 +360,53 @@ def build_hotel_node(rt: Runtime) -> Callable[[dict], dict]:
                 agent_name="住宿 Agent",
                 max_steps=4,
             )
-            pool = _pool_from_outputs(loop.outputs, "search_hotels")
-            hotels = _extract_hotels(rt, loop.final_text, pool)
+            raw_pool = _pool_from_outputs(loop.outputs, "search_hotels")
+            pool = _filter_hotels_by_budget(raw_pool, c.budget_hotel_per_night)
+            retried_with_budget = False
+            if c.budget_hotel_per_night is not None and not pool:
+                pool = _search_budget_hotels(rt, c)
+                retried_with_budget = bool(pool)
+            final_text = loop.final_text
+            if retried_with_budget:
+                final_text += (
+                    f"\n原候选没有每晚 {c.budget_hotel_per_night} 元内的酒店，"
+                    "已按预算上限重新检索，请只从新候选中选择。"
+                )
+            hotels = _extract_hotels(
+                rt,
+                final_text,
+                pool,
+                budget=c.budget_hotel_per_night,
+            )
 
+        detail = (
+            f"检索到 {len(raw_pool)} 个候选，预算内 {len(pool)} 个，选定 {len(hotels)} 个"
+            f"（调用工具 {len(loop.tool_calls)} 次）"
+        )
+        if retried_with_budget:
+            detail += f"；原候选均不符合每晚 {c.budget_hotel_per_night} 元预算，已重搜"
+        elif c.budget_hotel_per_night is not None and not pool:
+            detail += f"；未找到每晚 {c.budget_hotel_per_night} 元内的酒店"
         return {
             "hotels": [h.model_dump(mode="json") for h in hotels],
-            "events": [
-                {
-                    "agent": "住宿 Agent",
-                    "text": (
-                        f"检索到 {len(pool)} 个候选，选定 {len(hotels)} 个"
-                        f"（调用工具 {len(loop.tool_calls)} 次）"
-                    ),
-                }
-            ],
+            "events": [{"agent": "住宿 Agent", "text": detail}],
         }
 
     return hotel_node
 
 
 def _hotel_prompt(rt: Runtime, c: HardConstraints, anchors: list[str], profile: str = "") -> str:
+    if c.budget_hotel_per_night is not None:
+        budget_rule = (
+            f"每晚预算上限：{c.budget_hotel_per_night} 元（硬约束）。"
+            f"调用 search_hotels 时必须传入 max_price={c.budget_hotel_per_night}，"
+            "任何情况下都不能放宽预算。"
+        )
+    else:
+        budget_rule = "每晚预算上限：未指定。"
     return f"""目的地：{rt.city}
 入住：{c.start_date}  离店：{c.end_date}（{c.day_count} 晚）
-每晚预算上限：{c.budget_hotel_per_night or "未指定"} 元
+{budget_rule}
 希望靠近：{c.hotel_near_poi or "未指定"}
 同行人：{"、".join(c.companions) or "无特殊说明"}
 主要景点：{"、".join(anchors) or "尚未确定"}
@@ -396,7 +423,88 @@ def _hotel_prompt(rt: Runtime, c: HardConstraints, anchors: list[str], profile: 
 3. 价格是脱敏档位（¥5xx 表示 500-599 元），判断是否超预算时按档位下沿比较。"""
 
 
-def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list[Hotel]:
+def _price_min(value: Any) -> int | None:
+    if isinstance(value, PriceRange):
+        return value.min
+    if isinstance(value, dict):
+        try:
+            return PriceRange.model_validate(value).min
+        except (TypeError, ValueError):
+            raw = value.get("raw")
+            parsed = PriceRange.parse(raw if isinstance(raw, str) else None)
+            return parsed.min if parsed else None
+    if isinstance(value, str):
+        parsed = PriceRange.parse(value)
+        return parsed.min if parsed else None
+    return None
+
+
+def _filter_hotels_by_budget(
+    pool: dict[str, dict],
+    budget: int | None,
+) -> dict[str, dict]:
+    """按价格档位下沿过滤候选；预算未指定时保持原样。"""
+
+    if budget is None:
+        return dict(pool)
+    filtered: dict[str, dict] = {}
+    for hotel_id, raw in pool.items():
+        price_min = _price_min(raw.get("price"))
+        if price_min is not None and price_min <= budget:
+            filtered[hotel_id] = raw
+    return filtered
+
+
+def _hotel_to_pool_item(hotel: Hotel) -> dict[str, Any]:
+    return {
+        "id": hotel.id,
+        "name": hotel.name,
+        "address": hotel.address,
+        "lat": hotel.location.lat,
+        "lng": hotel.location.lng,
+        "star": hotel.star,
+        "price": hotel.price.model_dump(mode="json") if hotel.price else None,
+        "rating": hotel.rating,
+        "nearby_landmark": hotel.nearby_landmark,
+        "image": hotel.images[0] if hotel.images else None,
+        "detail_url": hotel.detail_url,
+    }
+
+
+def _search_budget_hotels(rt: Runtime, c: HardConstraints) -> dict[str, dict]:
+    """候选全部超预算时，用 max_price 再检索一次；不放宽每晚预算。"""
+
+    if c.budget_hotel_per_night is None:
+        return {}
+    try:
+        items = rt.providers.hotels.search_hotels(
+            rt.city,
+            checkin=c.start_date,
+            checkout=c.end_date,
+            near_poi=c.hotel_near_poi,
+            max_price=c.budget_hotel_per_night,
+            limit=20,
+        )
+    except Exception as exc:  # noqa: BLE001
+        rt.tracer.record(
+            name="住宿·预算重搜降级",
+            agent="住宿 Agent",
+            status="error",
+            output=str(exc),
+        )
+        return {}
+    pool = {item.id: _hotel_to_pool_item(item) for item in items}
+    return _filter_hotels_by_budget(pool, c.budget_hotel_per_night)
+
+
+def _extract_hotels(
+    rt: Runtime,
+    final_text: str,
+    pool: dict[str, dict],
+    *,
+    budget: int | None = None,
+) -> list[Hotel]:
+    pool = _filter_hotels_by_budget(pool, budget)
     if not pool:
         return []
     try:
@@ -422,11 +530,18 @@ def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list
         )
 
     out: list[Hotel] = []
+    seen: set[str] = set()
     for pick in selection.picks:
+        if pick.id in seen:
+            continue
         raw = pool.get(pick.id)
         if raw is None:
             continue
         price = raw.get("price")
+        price_min = _price_min(price)
+        if budget is not None and (price_min is None or price_min > budget):
+            continue
+        seen.add(pick.id)
         out.append(
             Hotel(
                 id=pick.id,
@@ -445,6 +560,29 @@ def _extract_hotels(rt: Runtime, final_text: str, pool: dict[str, dict]) -> list
                 source={"provider": "fliggy", "raw_id": pick.id},
             )
         )
+    if not out:
+        for hotel_id, raw in list(pool.items())[:3]:
+            price = raw.get("price")
+            price_min = _price_min(price)
+            if budget is not None and (price_min is None or price_min > budget):
+                continue
+            out.append(
+                Hotel(
+                    id=hotel_id,
+                    name=raw.get("name") or "",
+                    city=rt.city,
+                    address=raw.get("address"),
+                    location=GeoPoint(lat=raw["lat"], lng=raw["lng"]),
+                    star=raw.get("star"),
+                    price=price,
+                    rating=raw.get("rating"),
+                    nearby_landmark=raw.get("nearby_landmark"),
+                    recommend_reason="（预算内自动补选）",
+                    images=[raw["image"]] if raw.get("image") else [],
+                    detail_url=raw.get("detail_url"),
+                    source={"provider": "fliggy", "raw_id": hotel_id},
+                )
+            )
     return out
 
 

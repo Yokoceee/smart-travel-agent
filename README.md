@@ -106,6 +106,20 @@ uv run python scripts\verify_links.py
 
 逐项检查飞猪景点、飞猪酒店、景点周边酒店、Open-Meteo、高德 MCP、DeepSeek tool calling。
 
+### Benchmark 评测
+
+仓库内置 50 条受控旅行需求，对比单 Agent ReAct 基线、无校验多 Agent 和完整系统：
+
+```powershell
+uv run python scripts\run_benchmark.py --list-cases
+uv run python scripts\run_benchmark.py --split dev --limit 3 --variants all
+uv run python scripts\run_benchmark.py --variants all --runs 3
+```
+
+评测固定工具返回数据，自动统计硬约束通过率、事实引用准确率、结构合法率、
+端到端成功率和雨天适配率。详细说明见
+[benchmarks/travel/README.md](benchmarks/travel/README.md)。
+
 ### 命令行规划
 
 ```powershell

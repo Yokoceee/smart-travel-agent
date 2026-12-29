@@ -7,17 +7,19 @@ import json
 import math
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time as datetime_time
+from datetime import UTC, date, datetime
+from datetime import time as datetime_time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
 from ..agents.graph import TripPlanner
 from ..agents.models import TripPlanOut
 from ..agents.nodes import (
-    PLANNER_SYSTEM,
     Runtime,
     build_attraction_node,
     build_finalize_node,
@@ -26,6 +28,7 @@ from ..agents.nodes import (
     build_planner_node,
     build_weather_node,
 )
+from ..agents.react import run_tool_agent
 from ..agents.state import TripState
 from ..config import PROJECT_ROOT, Settings
 from ..llm import LLM
@@ -59,19 +62,33 @@ from .scoring import evaluate_case
 
 DEFAULT_CASES_PATH = PROJECT_ROOT / "benchmarks" / "travel" / "cases.jsonl"
 VARIANT_LABELS: dict[VariantName, str] = {
-    "single": "单 Agent 基线",
+    "single": "单 Agent ReAct 基线",
     "multi": "多 Agent（无校验）",
     "full": "完整系统（含校验纠错）",
 }
 
-SINGLE_AGENT_SYSTEM = (
-    PLANNER_SYSTEM
-    + """
+SINGLE_AGENT_MAX_STEPS = 14
+SINGLE_AGENT_SYSTEM = """你是国内旅行规划系统的单 Agent ReAct 基线。
+你需要独立完成完整流程，而不是等待其他 Agent 提供中间结果：
 
-这次你作为单 Agent 基线，一次性完成景点筛选、住宿选择、天气解读和逐日编排。
-你必须从给定候选里选择，遵守所有预算、日期、体力、必去/避开和闭馆限制。
-chosen_hotel_ids 的首项是最终采用的酒店，可在后面列出最多 5 家备选酒店。"""
-)
+1. 结合用户原话和结构化条件，确定日期、天数、总预算、每晚住宿预算、体力、
+   交通偏好、必去、避开和其他附加要求。
+2. 调用 search_attractions 获取候选景点；必要时调整关键词或类别再搜。
+   只能选择工具实际返回的景点 id，不能虚构景点。
+3. 调用 search_hotels 获取候选酒店。用户指定每晚预算时，必须传入
+   max_price=每晚预算上限；预算是硬约束，任何情况下都不能放宽，
+   也不能把超预算酒店列入最终推荐。
+4. 用 measure_commute 核实主要景点之间、酒店与景点之间的真实通勤时间，
+   不要把不可行的路线排进行程。
+5. 根据给定天气合理安排室内外活动；降水概率高于 60% 的日期优先室内景点。
+6. 输出完整逐日行程，遵守每日时间窗、总预算、每晚住宿预算、体力上限、
+   必去/避开和闭馆日，不能新增工具未返回的景点或酒店。
+7. 最后检查日期连续、交通已排入时间轴、预算区间和所有硬性条件。
+
+可用工具只有 search_attractions、search_hotels、measure_commute。
+工具返回的候选和通勤数据是事实依据；天气数据会在用户消息中直接给出。
+最终整理输出时，chosen_hotel_ids 的首项是最终采用的酒店，
+后面可以列出最多 5 家预算内备选酒店。"""
 
 
 @dataclass
@@ -149,46 +166,10 @@ def dataset_sha256(path: Path | str = DEFAULT_CASES_PATH) -> str:
 def _parse_hhmm(text: str, default: datetime_time) -> datetime_time:
     for fmt in ("%H:%M", "%H:%M:%S", "%H：%M"):
         try:
-            return datetime.fromisoformat(f"2000-01-01T{text.strip()}").time()
+            return datetime.strptime(text.strip(), fmt).time()
         except ValueError:
             continue
-    try:
-        return datetime.strptime(text.strip(), "%H:%M").time()
-    except ValueError:
-        return default
-
-
-def _candidate_attractions(fixture: FixtureData) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": item.id,
-            "name": item.name,
-            "category": item.category,
-            "is_free": item.is_free,
-            "is_outdoor": item.is_outdoor,
-            "closed_days": item.closed_days,
-            "suggest_duration_min": item.suggest_duration_min,
-            "lat": item.location.lat,
-            "lng": item.location.lng,
-        }
-        for item in fixture.attractions
-    ]
-
-
-def _candidate_hotels(fixture: FixtureData) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": item.id,
-            "name": item.name,
-            "star": item.star,
-            "price": item.price.model_dump(mode="json") if item.price else None,
-            "rating": item.rating,
-            "nearby_landmark": item.nearby_landmark,
-            "lat": item.location.lat,
-            "lng": item.location.lng,
-        }
-        for item in fixture.hotels
-    ]
+    return default
 
 
 def _candidate_weather(fixture: FixtureData) -> list[dict[str, Any]]:
@@ -209,19 +190,26 @@ def _single_agent_prompt(case: BenchmarkCase, fixture: FixtureData) -> str:
         case.constraints.model_dump(mode="json"),
         ensure_ascii=False,
     )
+    if case.constraints.budget_hotel_per_night is not None:
+        hotel_rule = (
+            f"调用 search_hotels 时必须传入 "
+            f"max_price={case.constraints.budget_hotel_per_night}，"
+            "并且最终推荐列表中的每一家酒店都必须在该预算内。"
+        )
+    else:
+        hotel_rule = "用户没有指定每晚酒店预算，search_hotels 可不传 max_price。"
     return (
         "【用户需求】\n"
         f"{case.user_input}\n\n"
         "【结构化硬性条件】\n"
         f"{constraints}\n\n"
-        "【候选景点】\n"
-        f"{json.dumps(_candidate_attractions(fixture), ensure_ascii=False)}\n\n"
-        "【候选酒店】\n"
-        f"{json.dumps(_candidate_hotels(fixture), ensure_ascii=False)}\n\n"
         "【天气】\n"
         f"{json.dumps(_candidate_weather(fixture), ensure_ascii=False)}\n\n"
-        "请以 TripPlanOut 结构输出完整行程；日程使用 YYYY-MM-DD，时间使用 HH:MM。\n"
-        "只能使用候选中的景点和酒店 id，不能新增地点。"
+        "【工具使用要求】\n"
+        "必须调用 search_attractions 获取景点候选，调用 search_hotels 获取酒店候选，"
+        "并用 measure_commute 核实主要节点之间的通勤。\n"
+        f"{hotel_rule}\n"
+        "工具未返回的景点、酒店或通勤数据不能编造。"
     )
 
 
@@ -300,20 +288,88 @@ def _materialize_single_plan(
     )
 
 
+def _tool_output_pool(
+    outputs: list[tuple[str, str]],
+    tool_name: str,
+) -> dict[str, dict[str, Any]]:
+    pool: dict[str, dict[str, Any]] = {}
+    for name, raw in outputs:
+        if name != tool_name:
+            continue
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                pool[str(item["id"])] = item
+    return pool
+
+
 def _run_single(
     case: BenchmarkCase,
     fixture: FixtureData,
+    providers: Providers,
     llm: MeteredLLM,
-) -> TripPlan:
-    out = llm.structured(
-        [
-            {"role": "system", "content": SINGLE_AGENT_SYSTEM},
-            {"role": "user", "content": _single_agent_prompt(case, fixture)},
-        ],
-        TripPlanOut,
-        temperature=0.3,
+) -> tuple[TripPlan, list[dict[str, Any]], dict[str, Any]]:
+    tracer = Tracer(f"bench-{case.id}-single")
+    toolkit = build_toolkit(providers, city=case.city)
+    loop = run_tool_agent(
+        llm,  # type: ignore[arg-type]
+        toolkit.all_tools,
+        system_prompt=SINGLE_AGENT_SYSTEM,
+        user_prompt=_single_agent_prompt(case, fixture),
+        tracer=tracer,
+        agent_name="单 Agent ReAct",
+        max_steps=SINGLE_AGENT_MAX_STEPS,
+        temperature=0.2,
     )
-    return _materialize_single_plan(case.constraints, out, fixture)
+    attraction_pool = _tool_output_pool(loop.outputs, "search_attractions")
+    hotel_pool = _tool_output_pool(loop.outputs, "search_hotels")
+    constraints = json.dumps(
+        case.constraints.model_dump(mode="json"),
+        ensure_ascii=False,
+    )
+    with tracer.step(
+        name="单 Agent·结构化行程",
+        agent="单 Agent ReAct",
+        kind="llm",
+    ):
+        out = llm.structured(
+            [
+                {"role": "system", "content": SINGLE_AGENT_SYSTEM},
+                {
+                    "role": "user",
+                    "content": (
+                        f"【用户需求】\n{case.user_input}\n\n"
+                        f"【结构化硬性条件】\n{constraints}\n\n"
+                        "【工具返回的景点候选】\n"
+                        f"{json.dumps(list(attraction_pool.values()), ensure_ascii=False)}\n\n"
+                        "【工具返回的酒店候选】\n"
+                        f"{json.dumps(list(hotel_pool.values()), ensure_ascii=False)}\n\n"
+                        "【天气】\n"
+                        f"{json.dumps(_candidate_weather(fixture), ensure_ascii=False)}\n\n"
+                        f"【你的分析结论】\n{loop.final_text}\n\n"
+                        "请按 TripPlanOut 结构输出完整行程，只使用工具返回的景点和酒店 id。"
+                    ),
+                },
+            ],
+            TripPlanOut,
+            temperature=0.3,
+        )
+    plan = _materialize_single_plan(case.constraints, out, fixture)
+    events = [
+        {
+            "agent": "单 Agent ReAct",
+            "text": (
+                f"完成 {len(loop.tool_calls)} 次工具调用，"
+                f"推理 {loop.steps} 轮，选定 {len(plan.days)} 天行程"
+            ),
+        }
+    ]
+    return plan, events, tracer.summary()
 
 
 def _build_no_verify_graph(runtime: Runtime):
@@ -396,13 +452,11 @@ def execute_variant(
     meter: MeteredLLM | None = None
     try:
         meter = MeteredLLM(LLM(settings))
+        providers = build_replay_providers(case, fixture)
         if variant == "single":
-            plan = _run_single(case, fixture, meter)
-            events: list[dict[str, Any]] = []
+            plan, events, trace_summary = _run_single(case, fixture, providers, meter)
             verification = None
-            trace_summary = None
         else:
-            providers = build_replay_providers(case, fixture)
             if variant == "multi":
                 plan, events, trace_summary = _run_multi(case, providers, settings, meter)
                 verification = None
@@ -440,46 +494,68 @@ def run_benchmark(
     settings: Settings,
     *,
     runs: int = 1,
+    workers: int = 1,
     progress: Callable[[CaseRunRecord], None] | None = None,
 ) -> list[CaseRunRecord]:
     if runs < 1:
         raise ValueError("runs 必须 >= 1")
-    records: list[CaseRunRecord] = []
+    if workers < 1:
+        raise ValueError("workers 必须 >= 1")
+
+    tasks: list[tuple[int, VariantName, BenchmarkCase, int]] = []
+    index = 0
     for variant in variants:
         for case in cases:
-            fixture = build_fixture(case)
             for run_index in range(1, runs + 1):
-                execution = execute_variant(
-                    variant,
-                    case,
-                    settings,
-                    fixture=fixture,
-                )
-                score = evaluate_case(
-                    case,
-                    fixture,
-                    execution.plan,
-                    completed=execution.completed,
-                )
-                record = CaseRunRecord(
-                    variant=variant,
-                    case_id=case.id,
-                    split=case.split,
-                    run_index=run_index,
-                    completed=execution.completed,
-                    error=execution.error,
-                    score=score,
-                    plan=execution.plan.model_dump(mode="json") if execution.plan else None,
-                    llm=execution.llm,
-                    wall_latency_ms=execution.wall_latency_ms,
-                    events=execution.events,
-                    verification=execution.verification,
-                    trace_summary=execution.trace_summary,
-                )
-                records.append(record)
-                if progress is not None:
-                    progress(record)
-    return records
+                tasks.append((index, variant, case, run_index))
+                index += 1
+
+    def run_one(
+        task: tuple[int, VariantName, BenchmarkCase, int],
+    ) -> tuple[int, CaseRunRecord]:
+        task_index, variant, case, run_index = task
+        fixture = build_fixture(case)
+        execution = execute_variant(variant, case, settings, fixture=fixture)
+        score = evaluate_case(
+            case,
+            fixture,
+            execution.plan,
+            completed=execution.completed,
+        )
+        return task_index, CaseRunRecord(
+            variant=variant,
+            case_id=case.id,
+            split=case.split,
+            run_index=run_index,
+            completed=execution.completed,
+            error=execution.error,
+            score=score,
+            plan=execution.plan.model_dump(mode="json") if execution.plan else None,
+            llm=execution.llm,
+            wall_latency_ms=execution.wall_latency_ms,
+            events=execution.events,
+            verification=execution.verification,
+            trace_summary=execution.trace_summary,
+        )
+
+    if workers == 1:
+        records = []
+        for task in tasks:
+            _, record = run_one(task)
+            records.append(record)
+            if progress is not None:
+                progress(record)
+        return records
+
+    ordered: list[CaseRunRecord | None] = [None] * len(tasks)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_one, task) for task in tasks]
+        for future in as_completed(futures):
+            task_index, record = future.result()
+            ordered[task_index] = record
+            if progress is not None:
+                progress(record)
+    return [record for record in ordered if record is not None]
 
 
 def _p95(values: list[int]) -> float:

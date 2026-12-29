@@ -17,6 +17,7 @@ data/runs/
 data/exports/
 data/memory.db
 data/*.log
+benchmarks/results/
 *.log
 
 # 临时脚本

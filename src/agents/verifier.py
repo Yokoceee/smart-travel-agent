@@ -109,7 +109,34 @@ def verify_plan(
                 )
             )
 
-    # 规则 3：雨天不宜安排户外景点
+    # 规则 3：所有推荐酒店必须符合每晚预算
+    if constraints.budget_hotel_per_night is not None:
+        for hotel in plan.hotel_recommendations:
+            if hotel.price is None:
+                issues.append(
+                    VerificationIssue(
+                        level="warning",
+                        rule="hotel_price_missing",
+                        detail=f"推荐酒店「{hotel.name}」缺少价格信息，无法核验每晚预算",
+                        suggestion="补充价格信息，或从推荐列表中移除",
+                    )
+                )
+                continue
+            if hotel.price.min > constraints.budget_hotel_per_night:
+                issues.append(
+                    VerificationIssue(
+                        level="error",
+                        rule="hotel_recommendation_over_budget",
+                        detail=(
+                            f"推荐酒店「{hotel.name}」每晚价格 {hotel.price.raw}"
+                            f"（最低 {hotel.price.min} 元），"
+                            f"超过每晚预算 {constraints.budget_hotel_per_night} 元"
+                        ),
+                        suggestion="移除该酒店，或换用预算范围内的候选",
+                    )
+                )
+
+    # 规则 4：雨天不宜安排户外景点
     if weather is not None:
         for day in plan.days:
             daily = weather.for_date(day.date)
@@ -133,7 +160,7 @@ def verify_plan(
                         )
                     )
 
-    # 规则 4：不去闭馆日
+    # 规则 5：不去闭馆日
     weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
     for day in plan.days:
         today = weekday_names[day.date.weekday()]
@@ -153,7 +180,7 @@ def verify_plan(
                         suggestion="调整到其它日期，或替换为同期开放的景点",
                     )
                 )
-    # 规则 5：每天景点数量与体力匹配
+    # 规则 6：每天景点数量与体力匹配
     cap = constraints.max_attractions_per_day()
     for day in plan.days:
         count = sum(1 for item in day.items if item.kind == "attraction")

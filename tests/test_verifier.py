@@ -10,7 +10,9 @@ from src.schemas import (
     DayPlan,
     GeoPoint,
     HardConstraints,
+    Hotel,
     PlanItem,
+    PriceRange,
     SourceRef,
     TripPlan,
     WeatherBundle,
@@ -81,6 +83,17 @@ def make_attraction(**kwargs) -> Attraction:
     return Attraction(**{**base, **kwargs})
 
 
+def make_hotel(hotel_id: str, price: str) -> Hotel:
+    return Hotel(
+        id=hotel_id,
+        name=f"测试酒店 {hotel_id}",
+        city="杭州",
+        location=GeoPoint(lat=30.2, lng=120.1),
+        price=PriceRange.parse(price),
+        source=SourceRef(provider="mock"),
+    )
+
+
 class TestDailyTime:
     def test_passes_within_limit(self):
         # 9:00-16:00，跨度 420 分钟，在 540 上限内
@@ -128,6 +141,25 @@ class TestBudget:
     def test_within_budget_passes(self):
         plan = make_plan([make_item(cost=100)])
         report = verify_plan(plan, make_constraints(budget_total=500))
+        assert report.passed
+
+    def test_detects_recommended_hotel_over_nightly_budget(self):
+        plan = make_plan(
+            [make_item(cost=100)],
+            hotels=[make_hotel("h1", "¥4xx"), make_hotel("h2", "¥6xx")],
+        )
+        report = verify_plan(plan, make_constraints(budget_hotel_per_night=500))
+        assert not report.passed
+        issue = next(i for i in report.issues if i.rule == "hotel_recommendation_over_budget")
+        assert "测试酒店 h2" in issue.detail
+        assert "600 元" in issue.detail
+
+    def test_recommended_hotels_within_nightly_budget_pass(self):
+        plan = make_plan(
+            [make_item(cost=100)],
+            hotels=[make_hotel("h1", "¥3xx"), make_hotel("h2", "¥5xx")],
+        )
+        report = verify_plan(plan, make_constraints(budget_hotel_per_night=500))
         assert report.passed
 
 

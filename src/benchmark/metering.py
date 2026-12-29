@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any, TypeVar
 
@@ -39,6 +40,7 @@ class MeteredLLM:
 
     def __init__(self, base: LLM) -> None:
         self._base = base
+        self._lock = threading.Lock()
         self.calls = 0
         self.prompt_tokens = 0
         self.completion_tokens = 0
@@ -58,7 +60,8 @@ class MeteredLLM:
         json_mode: bool = False,
     ) -> Any:
         started = time.perf_counter()
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         try:
             response = self._base.chat(
                 messages,
@@ -67,15 +70,18 @@ class MeteredLLM:
                 json_mode=json_mode,
             )
         finally:
-            self.llm_latency_ms += int((time.perf_counter() - started) * 1000)
+            elapsed = int((time.perf_counter() - started) * 1000)
+            with self._lock:
+                self.llm_latency_ms += elapsed
 
         usage = getattr(response, "usage", None)
         prompt = _usage_value(usage, "prompt_tokens")
         completion = _usage_value(usage, "completion_tokens")
         total = _usage_value(usage, "total_tokens") or prompt + completion
-        self.prompt_tokens += prompt
-        self.completion_tokens += completion
-        self.total_tokens += total
+        with self._lock:
+            self.prompt_tokens += prompt
+            self.completion_tokens += completion
+            self.total_tokens += total
         return response
 
     def text(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
@@ -120,11 +126,17 @@ class MeteredLLM:
         raise LLMError(f"结构化输出重试 {max_retries + 1} 次仍失败: {last_error}")
 
     def stats(self) -> LLMRunStats:
+        with self._lock:
+            calls = self.calls
+            prompt_tokens = self.prompt_tokens
+            completion_tokens = self.completion_tokens
+            total_tokens = self.total_tokens
+            llm_latency_ms = self.llm_latency_ms
         return LLMRunStats(
             model=self.model,
-            calls=self.calls,
-            prompt_tokens=self.prompt_tokens,
-            completion_tokens=self.completion_tokens,
-            total_tokens=self.total_tokens,
-            llm_latency_ms=self.llm_latency_ms,
+            calls=calls,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            llm_latency_ms=llm_latency_ms,
         )

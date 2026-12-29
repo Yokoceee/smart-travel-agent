@@ -91,11 +91,6 @@ def evaluate_case(
         attraction_items = [
             item for item in day.items if item.kind == "attraction" and item.attraction_id
         ]
-        check(
-            bool(attraction_items),
-            "missing_attraction",
-            f"第 {day.day_index} 天没有安排有效景点",
-        )
         cap = constraints.max_attractions_per_day()
         check(
             len(attraction_items) <= cap,

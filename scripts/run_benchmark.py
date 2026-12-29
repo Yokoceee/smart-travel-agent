@@ -66,6 +66,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=0, help="最多跑多少条用例，0 表示不限")
     parser.add_argument("--runs", type=int, default=1, help="每种方案对每条用例运行几轮")
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="并发的用例-方案任务数；默认 1，建议先小规模验证后再调高",
+    )
+    parser.add_argument(
         "--output-dir",
         default="",
         help="结果输出目录，默认写入 benchmarks/results/<时间戳>/",
@@ -157,13 +163,14 @@ def main() -> int:
 
     print(
         f"Benchmark 开始：{len(cases)} 条用例 × {len(variants)} 种方案 × {args.runs} 轮，"
-        f"模型 {settings.deepseek_model}"
+        f"并发 {args.workers}，模型 {settings.deepseek_model}"
     )
     records = run_benchmark(
         cases,
         variants,
         settings,
         runs=args.runs,
+        workers=args.workers,
         progress=_progress,
     )
     report = build_report(
